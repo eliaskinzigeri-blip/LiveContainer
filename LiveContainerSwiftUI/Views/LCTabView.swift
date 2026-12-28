@@ -216,9 +216,21 @@ struct LCTabView: View {
         LCUtils.appGroupUserDefault.set(true, forKey: "LCHideCollapsedDock")
         LCUtils.appGroupUserDefault.set(true, forKey: "LCMaxOneAppOnStage")
     }
+    
+    /// Second set of defaults, applied once on top of the first one: an app iOS stopped in the background
+    /// is opened again by itself instead of showing "This app has been terminated".
+    func scApplyRelaunchDefaults() {
+        guard UserDefaults.sideStoreExist() else { return }
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: "SCRelaunchDefaultsApplied") else { return }
+        defaults.set(true, forKey: "SCRelaunchDefaultsApplied")
+        LCUtils.appGroupUserDefault.set(true, forKey: "LCSkipTerminatedScreen")
+        LCUtils.appGroupUserDefault.set(true, forKey: "LCRestartTerminatedApp")
+    }
 
     func scHandleStartup() {
         scApplyImmersiveDefaults()
+        scApplyRelaunchDefaults()
         scSyncSideStoreCertificate()
         if crashReportShow || errorShow {
             scCover = false

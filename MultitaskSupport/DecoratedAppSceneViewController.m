@@ -365,6 +365,12 @@
         } else {
             self.pid = vc.pid;
             [self updateOriginalFrame];
+            // SideStore shell: PiP starts by itself when the user leaves the app
+            if (@available(iOS 16.0, *)) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [PiPManager.shared prepareAutoPiPWithVC:vc];
+                });
+            }
             if (self.pidAvailableHandler) {
                 self.pidAvailableHandler(@(self.pid), nil);
             }

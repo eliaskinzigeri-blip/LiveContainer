@@ -15,6 +15,8 @@ API_AVAILABLE(ios(16.0))
 @property(nonatomic, strong) AVPictureInPictureVideoCallViewController *pipVideoCallViewController;
 @property(nonatomic, strong) AVPictureInPictureController *pipController;
 @property(nonatomic) AppSceneViewController* displayingVC;
+// SideStore shell: true while a PiP started by iOS when leaving the app is showing
+@property(nonatomic) BOOL scStartedAutomatically;
 @end
 
 
@@ -48,7 +50,51 @@ static PiPManager* sharedInstance = nil;
     NSError* error = nil;
     [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:&error];
     [[AVAudioSession sharedInstance] setActive:YES withOptions:1 error:&error];
+    // SideStore shell: coming back to SideStore brings the app back from PiP to its full window
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(scHostDidBecomeActive) name:UIApplicationDidBecomeActiveNotification object:nil];
     return self;
+}
+
++ (BOOL)autoPiPEnabled {
+    if(![NSUserDefaults sideStoreExist]) return NO;
+    id value = [NSUserDefaults.standardUserDefaults objectForKey:@"SCAutoPiP"];
+    return value ? [value boolValue] : YES;
+}
+
+- (void)scHostDidBecomeActive {
+    if(self.scStartedAutomatically && self.pipController.isPictureInPictureActive) {
+        [self.pipController stopPictureInPicture];
+    }
+    self.scStartedAutomatically = NO;
+}
+
+/// Builds the PiP controller for `vc`, ready to be started by hand or by iOS.
+- (void)setUpControllerWithVC:(AppSceneViewController*)vc {
+    self.displayingVC = vc;
+    self.pipVideoCallViewController = [AVPictureInPictureVideoCallViewController new];
+    self.pipVideoCallViewController.preferredContentSize = vc.view.bounds.size;
+    if(vc.usesHostingControllerAPI) {
+        self.pipVideoCallContentView = [[UIView alloc] initWithFrame:self.pipVideoCallViewController.view.bounds];
+        //self.pipVideoCallContentView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        self.pipVideoCallContentView.layer.anchorPoint = CGPointMake(0, 0);
+        self.pipVideoCallContentView.layer.position = CGPointMake(0, 0);
+        [self.pipVideoCallViewController.view addSubview:self.pipVideoCallContentView];
+    } else {
+        self.pipVideoCallContentView = vc.contentView;
+    }
+    AVPictureInPictureControllerContentSource* contentSource =  [[AVPictureInPictureControllerContentSource alloc] initWithActiveVideoCallSourceView:vc.view contentViewController:self.pipVideoCallViewController];
+    self.pipController = [[AVPictureInPictureController alloc] initWithContentSource:contentSource];
+    self.pipController.canStartPictureInPictureAutomaticallyFromInline = YES;
+    self.pipController.delegate = self;
+    [self.pipController setValue:@1 forKey:@"controlsStyle"];
+}
+
+// needs proper testing on device: relies on iOS starting a video-call PiP by itself when the host leaves
+- (void)prepareAutoPiPWithVC:(AppSceneViewController*)vc {
+    if(!PiPManager.autoPiPEnabled || !vc) return;
+    if(self.pipController.isPictureInPictureActive) return;   // never take over a PiP that is showing
+    if(self.displayingVC == vc && self.pipController) return;
+    [self setUpControllerWithVC:vc];
 }
 
 - (void)startPiPWithVC:(AppSceneViewController*)vc {
@@ -58,23 +104,7 @@ static PiPManager* sharedInstance = nil;
         [self pictureInPictureControllerDidStopPictureInPicture:self.pipController];
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)([self.pipController isPictureInPictureActive] * 0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        self.displayingVC = vc;
-        self.pipVideoCallViewController = [AVPictureInPictureVideoCallViewController new];
-        self.pipVideoCallViewController.preferredContentSize = vc.view.bounds.size;
-        if(vc.usesHostingControllerAPI) {
-            self.pipVideoCallContentView = [[UIView alloc] initWithFrame:self.pipVideoCallViewController.view.bounds];
-            //self.pipVideoCallContentView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-            self.pipVideoCallContentView.layer.anchorPoint = CGPointMake(0, 0);
-            self.pipVideoCallContentView.layer.position = CGPointMake(0, 0);
-            [self.pipVideoCallViewController.view addSubview:self.pipVideoCallContentView];
-        } else {
-            self.pipVideoCallContentView = vc.contentView;
-        }
-        AVPictureInPictureControllerContentSource* contentSource =  [[AVPictureInPictureControllerContentSource alloc] initWithActiveVideoCallSourceView:vc.view contentViewController:self.pipVideoCallViewController];
-        self.pipController = [[AVPictureInPictureController alloc] initWithContentSource:contentSource];
-        self.pipController.canStartPictureInPictureAutomaticallyFromInline = YES;
-        self.pipController.delegate = self;
-        [self.pipController setValue:@1 forKey:@"controlsStyle"];
+        [self setUpControllerWithVC:vc];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self.pipController startPictureInPicture];
         });
@@ -88,6 +118,8 @@ static PiPManager* sharedInstance = nil;
 
 // PIP delegate
 - (void)pictureInPictureControllerWillStartPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    // started by iOS while SideStore goes to the background (not from the window menu)
+    self.scStartedAutomatically = UIApplication.sharedApplication.applicationState != UIApplicationStateActive;
     [self.displayingDecoratedVC minimizeWindowPiP];
     if(self.displayingVC.usesHostingControllerAPI) {
         self.pipVideoCallContentView.frame = CGRectMake(0, 0, self.displayingVC.view.bounds.size.width, self.displayingVC.view.bounds.size.height);
@@ -127,6 +159,13 @@ static PiPManager* sharedInstance = nil;
     if([NSUserDefaults.lcSharedDefaults boolForKey:@"LCAutoEndPiP"]) {
         self.pipController = nil;
         self.pipVideoCallViewController = nil;
+        // SideStore shell: get ready again for the next time the user leaves the app
+        AppSceneViewController *vc = self.displayingVC;
+        if(PiPManager.autoPiPEnabled && vc) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self prepareAutoPiPWithVC:vc];
+            });
+        }
     }
     // FIXME: HostingController path causes a tiny flicker during transition to and from PiP.
 }
