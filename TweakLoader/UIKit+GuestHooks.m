@@ -3,6 +3,7 @@
 #import "UIKitPrivate.h"
 #import "../LiveContainer/utils.h"
 #import <LocalAuthentication/LocalAuthentication.h>
+#import <objc/message.h>
 #import "Localization.h"
 
 UIInterfaceOrientation LCOrientationLock = UIInterfaceOrientationUnknown;
@@ -102,6 +103,19 @@ void LCShowSwitchAppConfirmation(NSURL *url, NSString* bundleId, bool isSharedAp
     // LiveContainer's launcher (behind its plain screen), never straight to the app: the launcher is
     // what patches and signs the app and its tweaks, including tweaks updated since the last launch.
     if (NSUserDefaults.sideStoreExist) {
+        // the app is still open in a window (possibly in PiP): bring it back as it was, without relaunching
+        NSString *bundleName = nil, *containerFolderName = nil;
+        for (NSURLQueryItem *item in newUrlComp.queryItems) {
+            if ([item.name isEqualToString:@"bundle-name"]) bundleName = item.value;
+            else if ([item.name isEqualToString:@"container-folder-name"]) containerFolderName = item.value;
+        }
+        Class dockClass = NSClassFromString(@"LiveContainerSwiftUI.MultitaskDockManager") ?: NSClassFromString(@"MultitaskDockManager");
+        SEL bringSelector = NSSelectorFromString(@"scBringRunningAppWithBundleName:containerFolderName:");
+        id dock = [dockClass respondsToSelector:@selector(shared)] ? [dockClass performSelector:@selector(shared)] : nil;
+        if (dock && [dock respondsToSelector:bringSelector] &&
+            ((BOOL (*)(id, SEL, NSString *, NSString *))objc_msgSend)(dock, bringSelector, bundleName, containerFolderName)) {
+            return;
+        }
         [NSUserDefaults.lcUserDefaults removeObjectForKey:@"selected"];
         [NSUserDefaults.lcUserDefaults removeObjectForKey:@"selectedContainer"];
         [NSUserDefaults.lcUserDefaults setBool:NO forKey:@"LCOpenSideStore"];

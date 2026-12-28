@@ -587,6 +587,27 @@ class AppInfoProvider {
         }
     }
     
+    /// SideStore shell: a Home Screen icon tapped while its app is still open in a window brings that window
+    /// back (out of PiP, full screen) instead of launching the app again, so the app stays where the user left it.
+    /// Returns false when the app is not open.
+    @objc public func scBringRunningApp(bundleName: String?, containerFolderName: String?) -> Bool {
+        let match = apps.first { app in
+            if let containerFolderName, !containerFolderName.isEmpty, app.appUUID == containerFolderName {
+                return true
+            }
+            if let bundleName, !bundleName.isEmpty, let path = app.appInfo?.relativeBundlePath {
+                return path == bundleName || (path as NSString).lastPathComponent == bundleName
+            }
+            return false
+        }
+        guard let match, match.view != nil else { return false }
+        guard bringMultitaskViewToFront(uuid: match.appUUID) else { return false }
+        if Self.scImmersiveEnabled {
+            scEnterImmersive()
+        }
+        return true
+    }
+    
     // Find and bring corresponding multitask view to front
     func bringMultitaskViewToFront(uuid: String, from center: CGPoint? = nil) -> Bool {
         guard let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene else {
