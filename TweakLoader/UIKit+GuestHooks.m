@@ -803,3 +803,88 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
     }
 }
 @end
+
+#pragma mark - SideStore shell: video playback state
+
+// SideStore shell: tells LiveContainer whether this app is playing a video (not just sound), so that
+// PiP only starts by itself when the user leaves during a video. Read by PiPManager in the host.
+// needs proper testing on device: apps with their own video pipeline may not be detected
+#import <AVFoundation/AVFoundation.h>
+#import <notify.h>
+
+static NSHashTable *scPlayingVideoObjects;
+
+static NSString *scVideoStateKey(void) {
+    static NSString *key;
+    if (!key) {
+        // the container folder name, which is what the host knows the app window by
+        NSString *home = @(getenv("HOME") ?: "");
+        key = [@"SCVideoPlaying." stringByAppendingString:home.lastPathComponent];
+    }
+    return key;
+}
+
+static BOOL scObjectIsPlayingVideo(id object) {
+    // classes looked up by name: TweakLoader does not link AVFoundation, the app does
+    if ([object isKindOfClass:NSClassFromString(@"AVPlayer")]) {
+        AVPlayer *player = object;
+        if (player.rate == 0) return NO;
+        CGSize size = player.currentItem.presentationSize;
+        return size.width > 0 && size.height > 0;
+    }
+    if (@available(iOS 14.0, *)) {
+        if ([object isKindOfClass:NSClassFromString(@"AVSampleBufferRenderSynchronizer")]) {
+            AVSampleBufferRenderSynchronizer *synchronizer = object;
+            if (synchronizer.rate == 0) return NO;
+            for (id renderer in synchronizer.renderers) {
+                if ([renderer isKindOfClass:NSClassFromString(@"AVSampleBufferDisplayLayer")]) return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static void scPublishVideoState(BOOL playing) {
+    [NSUserDefaults.lcSharedDefaults setBool:playing forKey:scVideoStateKey()];
+    [NSUserDefaults.lcSharedDefaults synchronize];
+    notify_post("io.sidestore.shell.video-state");
+}
+
+static void scUpdateVideoState(id object, BOOL allowRecheck) {
+    if (!object) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BOOL wasPlaying = scPlayingVideoObjects.allObjects.count > 0;
+        BOOL playing = scObjectIsPlayingVideo(object);
+        if (playing) [scPlayingVideoObjects addObject:object];
+        else [scPlayingVideoObjects removeObject:object];
+        BOOL isPlaying = scPlayingVideoObjects.allObjects.count > 0;
+        if (isPlaying != wasPlaying) scPublishVideoState(isPlaying);
+        
+        // the video size is often only known a moment after playback starts
+        if (!playing && allowRecheck && [object isKindOfClass:NSClassFromString(@"AVPlayer")] && ((AVPlayer *)object).rate != 0) {
+            __weak id weakObject = object;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                scUpdateVideoState(weakObject, NO);
+            });
+        }
+    });
+}
+
+__attribute__((constructor))
+static void SCVideoStateInit(void) {
+    if (!NSUserDefaults.lcGuestAppId || !NSUserDefaults.isLiveProcess) return;
+    scPlayingVideoObjects = [NSHashTable weakObjectsHashTable];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        scPublishVideoState(NO);   // forget the state of a previous launch
+    });
+    if (@available(iOS 15.0, *)) {
+        [NSNotificationCenter.defaultCenter addObserverForName:@"AVPlayerRateDidChangeNotification" object:nil queue:nil usingBlock:^(NSNotification *note) {
+            scUpdateVideoState(note.object, YES);
+        }];
+    }
+    if (@available(iOS 14.0, *)) {
+        [NSNotificationCenter.defaultCenter addObserverForName:@"AVSampleBufferRenderSynchronizerRateDidChangeNotification" object:nil queue:nil usingBlock:^(NSNotification *note) {
+            scUpdateVideoState(note.object, YES);
+        }];
+    }
+}

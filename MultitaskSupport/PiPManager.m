@@ -8,6 +8,7 @@
 #include "AppSceneViewController.h"
 #include "DecoratedAppSceneViewController.h"
 #include "../LiveContainer/utils.h"
+#include <notify.h>
 
 API_AVAILABLE(ios(16.0))
 @interface PiPManager()
@@ -17,6 +18,8 @@ API_AVAILABLE(ios(16.0))
 @property(nonatomic) AppSceneViewController* displayingVC;
 // SideStore shell: true while a PiP started by iOS when leaving the app is showing
 @property(nonatomic) BOOL scStartedAutomatically;
+// SideStore shell: bumped on every video state change, to cancel a pending "video stopped"
+@property(nonatomic) NSUInteger scVideoStateGeneration;
 @end
 
 
@@ -52,7 +55,35 @@ static PiPManager* sharedInstance = nil;
     [[AVAudioSession sharedInstance] setActive:YES withOptions:1 error:&error];
     // SideStore shell: coming back to SideStore brings the app back from PiP to its full window
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(scHostDidBecomeActive) name:UIApplicationDidBecomeActiveNotification object:nil];
+    // SideStore shell: the guest app says when it plays a video (TweakLoader, UIKit+GuestHooks.m)
+    int token = 0;
+    __weak PiPManager *weakSelf = self;
+    notify_register_dispatch("io.sidestore.shell.video-state", &token, dispatch_get_main_queue(), ^(int t) {
+        [weakSelf scRefreshAutoStart];
+    });
     return self;
+}
+
+- (BOOL)scDisplayedAppPlaysVideo {
+    NSString *dataUUID = self.displayingVC.dataUUID;
+    if(!dataUUID) return NO;
+    return [NSUserDefaults.lcSharedDefaults boolForKey:[@"SCVideoPlaying." stringByAppendingString:dataUUID]];
+}
+
+/// PiP starts by itself when leaving only while the app plays a video.
+- (void)scRefreshAutoStart {
+    if(!PiPManager.autoPiPEnabled || !self.pipController) return;
+    NSUInteger generation = ++self.scVideoStateGeneration;
+    if([self scDisplayedAppPlaysVideo]) {
+        self.pipController.canStartPictureInPictureAutomaticallyFromInline = YES;
+    } else {
+        // a video paused because the user is leaving must still go to PiP: turn it off a little later
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if(generation != self.scVideoStateGeneration || self.pipController.isPictureInPictureActive) return;
+            if(UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+            self.pipController.canStartPictureInPictureAutomaticallyFromInline = NO;
+        });
+    }
 }
 
 + (BOOL)autoPiPEnabled {
@@ -84,7 +115,8 @@ static PiPManager* sharedInstance = nil;
     }
     AVPictureInPictureControllerContentSource* contentSource =  [[AVPictureInPictureControllerContentSource alloc] initWithActiveVideoCallSourceView:vc.view contentViewController:self.pipVideoCallViewController];
     self.pipController = [[AVPictureInPictureController alloc] initWithContentSource:contentSource];
-    self.pipController.canStartPictureInPictureAutomaticallyFromInline = YES;
+    // SideStore shell: with automatic PiP, only during a video (see scRefreshAutoStart)
+    self.pipController.canStartPictureInPictureAutomaticallyFromInline = PiPManager.autoPiPEnabled ? [self scDisplayedAppPlaysVideo] : YES;
     self.pipController.delegate = self;
     [self.pipController setValue:@1 forKey:@"controlsStyle"];
 }
