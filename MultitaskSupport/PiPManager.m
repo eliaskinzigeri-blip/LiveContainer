@@ -20,7 +20,14 @@ API_AVAILABLE(ios(16.0))
 @property(nonatomic) BOOL scStartedAutomatically;
 // SideStore shell: bumped on every video state change, to cancel a pending "video stopped"
 @property(nonatomic) NSUInteger scVideoStateGeneration;
+// SideStore shell: the guest app asked for PiP itself (its own PiP button): show only its video
+@property(nonatomic) BOOL scGuestRequested;
+// SideStore shell: part of the guest window shown in PiP, in fractions of the window (CGRectNull: all of it)
+@property(nonatomic) CGRect scCropRect;
 @end
+
+// SideStore shell: open app windows by container folder name, to find the one whose app asked for PiP
+static NSMapTable<NSString *, AppSceneViewController *> *scAppWindows;
 
 
 @implementation PiPManager
@@ -61,7 +68,50 @@ static PiPManager* sharedInstance = nil;
     notify_register_dispatch("io.sidestore.shell.video-state", &token, dispatch_get_main_queue(), ^(int t) {
         [weakSelf scRefreshAutoStart];
     });
+    // SideStore shell: the guest app pressed its own PiP button, or stopped its PiP
+    int requestToken = 0, stopToken = 0;
+    notify_register_dispatch("io.sidestore.shell.pip-request", &requestToken, dispatch_get_main_queue(), ^(int t) {
+        [weakSelf scGuestRequestedPiP];
+    });
+    notify_register_dispatch("io.sidestore.shell.pip-stop", &stopToken, dispatch_get_main_queue(), ^(int t) {
+        PiPManager *strongSelf = weakSelf;
+        if(strongSelf.pipController.isPictureInPictureActive && !CGRectIsNull(strongSelf.scCropRect)) {
+            [strongSelf.pipController stopPictureInPicture];
+        }
+    });
+    _scCropRect = CGRectNull;
     return self;
+}
+
+- (NSString *)scKey:(NSString *)prefix for:(NSString *)dataUUID {
+    return [prefix stringByAppendingString:dataUUID ?: @""];
+}
+
+/// Fraction of the guest window that holds the video the guest wants in PiP (CGRectNull if unknown).
+- (CGRect)scGuestPiPRectFor:(NSString *)dataUUID {
+    NSString *value = [NSUserDefaults.lcSharedDefaults stringForKey:[self scKey:@"SCPiPRect." for:dataUUID]];
+    if(!value) return CGRectNull;
+    CGRect rect = CGRectFromString(value);
+    if(rect.size.width <= 0.01 || rect.size.height <= 0.01) return CGRectNull;
+    return CGRectIntersection(rect, CGRectMake(0, 0, 1, 1));
+}
+
+/// The guest app set up a PiP that may start by itself when leaving (canStartPictureInPictureAutomaticallyFromInline).
+- (BOOL)scDisplayedAppAllowsAutoPiP {
+    NSString *dataUUID = self.displayingVC.dataUUID;
+    if(!dataUUID) return NO;
+    return [NSUserDefaults.lcSharedDefaults boolForKey:[self scKey:@"SCPiPAuto." for:dataUUID]];
+}
+
+- (void)scGuestRequestedPiP {
+    if(!PiPManager.autoPiPEnabled) return;
+    NSString *dataUUID = [NSUserDefaults.lcSharedDefaults stringForKey:@"SCPiPRequestUUID"];
+    AppSceneViewController *vc = dataUUID ? [scAppWindows objectForKey:dataUUID] : nil;
+    if(!vc) return;
+    if(self.pipController.isPictureInPictureActive && self.displayingVC == vc) return;
+    [self startPiPWithVC:vc];
+    // after the synchronous clean-up of startPiPWithVC, which resets the flag; PiP starts a moment later
+    self.scGuestRequested = YES;
 }
 
 - (BOOL)scDisplayedAppPlaysVideo {
@@ -70,11 +120,11 @@ static PiPManager* sharedInstance = nil;
     return [NSUserDefaults.lcSharedDefaults boolForKey:[@"SCVideoPlaying." stringByAppendingString:dataUUID]];
 }
 
-/// PiP starts by itself when leaving only while the app plays a video.
+/// PiP starts by itself when leaving only when the app asked for it (its own automatic PiP) and plays a video.
 - (void)scRefreshAutoStart {
     if(!PiPManager.autoPiPEnabled || !self.pipController) return;
     NSUInteger generation = ++self.scVideoStateGeneration;
-    if([self scDisplayedAppPlaysVideo]) {
+    if([self scDisplayedAppPlaysVideo] && [self scDisplayedAppAllowsAutoPiP]) {
         self.pipController.canStartPictureInPictureAutomaticallyFromInline = YES;
     } else {
         // a video paused because the user is leaving must still go to PiP: turn it off a little later
@@ -86,6 +136,8 @@ static PiPManager* sharedInstance = nil;
     }
 }
 
+/// SideStore shell: the apps' own PiP is passed through to iOS (SCAutoPiP, on by default).
+/// A window is never put in PiP on its own any more: only when its app asks for it.
 + (BOOL)autoPiPEnabled {
     if(![NSUserDefaults sideStoreExist]) return NO;
     id value = [NSUserDefaults.standardUserDefaults objectForKey:@"SCAutoPiP"];
@@ -116,7 +168,7 @@ static PiPManager* sharedInstance = nil;
     AVPictureInPictureControllerContentSource* contentSource =  [[AVPictureInPictureControllerContentSource alloc] initWithActiveVideoCallSourceView:vc.view contentViewController:self.pipVideoCallViewController];
     self.pipController = [[AVPictureInPictureController alloc] initWithContentSource:contentSource];
     // SideStore shell: with automatic PiP, only during a video (see scRefreshAutoStart)
-    self.pipController.canStartPictureInPictureAutomaticallyFromInline = PiPManager.autoPiPEnabled ? [self scDisplayedAppPlaysVideo] : YES;
+    self.pipController.canStartPictureInPictureAutomaticallyFromInline = PiPManager.autoPiPEnabled ? ([self scDisplayedAppPlaysVideo] && [self scDisplayedAppAllowsAutoPiP]) : YES;
     self.pipController.delegate = self;
     [self.pipController setValue:@1 forKey:@"controlsStyle"];
 }
@@ -124,6 +176,8 @@ static PiPManager* sharedInstance = nil;
 // needs proper testing on device: relies on iOS starting a video-call PiP by itself when the host leaves
 - (void)prepareAutoPiPWithVC:(AppSceneViewController*)vc {
     if(!PiPManager.autoPiPEnabled || !vc) return;
+    if(!scAppWindows) scAppWindows = [NSMapTable strongToWeakObjectsMapTable];
+    if(vc.dataUUID) [scAppWindows setObject:vc forKey:vc.dataUUID];
     if(self.pipController.isPictureInPictureActive) return;   // never take over a PiP that is showing
     if(self.displayingVC == vc && self.pipController) return;
     [self setUpControllerWithVC:vc];
@@ -152,6 +206,9 @@ static PiPManager* sharedInstance = nil;
 - (void)pictureInPictureControllerWillStartPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
     // started by iOS while SideStore goes to the background (not from the window menu)
     self.scStartedAutomatically = UIApplication.sharedApplication.applicationState != UIApplicationStateActive;
+    // the app's own PiP (button or automatic) shows only its video, like a regular PiP
+    BOOL guestPiP = self.scGuestRequested || (self.scStartedAutomatically && [self scDisplayedAppAllowsAutoPiP]);
+    self.scCropRect = (PiPManager.autoPiPEnabled && guestPiP) ? [self scGuestPiPRectFor:self.displayingVC.dataUUID] : CGRectNull;
     [self.displayingDecoratedVC minimizeWindowPiP];
     if(self.displayingVC.usesHostingControllerAPI) {
         self.pipVideoCallContentView.frame = CGRectMake(0, 0, self.displayingVC.view.bounds.size.width, self.displayingVC.view.bounds.size.height);
@@ -166,6 +223,14 @@ static PiPManager* sharedInstance = nil;
                                    options:NSKeyValueObservingOptionNew
                                    context:NULL];
     self.pipVideoCallViewController.preferredContentSize = self.displayingVC.view.bounds.size;
+    if(!CGRectIsNull(self.scCropRect)) {
+        CGSize full = self.displayingVC.view.bounds.size;
+        self.pipVideoCallViewController.preferredContentSize = CGSizeMake(full.width * self.scCropRect.size.width, full.height * self.scCropRect.size.height);
+        self.pipVideoCallViewController.additionalSafeAreaInsets = UIEdgeInsetsZero;
+        // scale and move from the top left corner so the video fills the PiP window
+        self.pipVideoCallContentView.layer.anchorPoint = CGPointZero;
+        self.pipVideoCallContentView.layer.position = CGPointZero;
+    }
     [self.displayingVC setBackgroundNotificationEnabled:false];
     self.displayingVC.shouldIgnoreSceneUpdates = YES;
 }
@@ -188,6 +253,17 @@ static PiPManager* sharedInstance = nil;
     [self.displayingDecoratedVC updateVerticalConstraints];
     
     self.pipVideoCallContentView.transform = CGAffineTransformIdentity;
+    if(!CGRectIsNull(self.scCropRect) && !self.displayingVC.usesHostingControllerAPI) {
+        // the content view went back into the window: restore its usual anchor and frame
+        self.displayingVC.contentView.layer.anchorPoint = CGPointMake(0.5, 0.5);
+        self.displayingVC.contentView.frame = self.displayingVC.view.bounds;
+    }
+    if(!CGRectIsNull(self.scCropRect)) {
+        // tell the guest app its PiP ended, so its player UI comes back
+        notify_post("io.sidestore.shell.pip-ended");
+    }
+    self.scCropRect = CGRectNull;
+    self.scGuestRequested = NO;
     if([NSUserDefaults.lcSharedDefaults boolForKey:@"LCAutoEndPiP"]) {
         self.pipController = nil;
         self.pipVideoCallViewController = nil;
@@ -209,6 +285,19 @@ static PiPManager* sharedInstance = nil;
 - (void)observeValueForKeyPath:(NSString*)keyPath ofObject:(NSObject*)object change:(NSDictionary<NSString *,id> *) change context:(void *) context {
     CGRect rect = [change[@"new"] CGRectValue];
     CGFloat scale = self.displayingVC.usesHostingControllerAPI ? self.displayingVC.scaleRatio : 1;
+    if(!CGRectIsNull(self.scCropRect)) {
+        // SideStore shell: show only the guest's video area, scaled to fill the PiP window
+        CGSize full = CGSizeMake(self.displayingVC.contentView.bounds.size.width * scale, self.displayingVC.contentView.bounds.size.height * scale);
+        CGRect crop = CGRectMake(self.scCropRect.origin.x * full.width, self.scCropRect.origin.y * full.height,
+                                 self.scCropRect.size.width * full.width, self.scCropRect.size.height * full.height);
+        if(crop.size.width > 0 && crop.size.height > 0) {
+            // same convention as below (content measured as bounds × scale); needs proper testing on device
+            CGAffineTransform t = CGAffineTransformMakeScale(rect.size.width / crop.size.width, rect.size.height / crop.size.height);
+            t = CGAffineTransformTranslate(t, -crop.origin.x, -crop.origin.y);
+            self.pipVideoCallContentView.transform = t;
+            return;
+        }
+    }
     CGAffineTransform transform1 = CGAffineTransformScale(CGAffineTransformIdentity, rect.size.width / self.displayingVC.contentView.bounds.size.width/scale,rect.size.height /self.displayingVC.contentView.bounds.size.height/scale);
     self.pipVideoCallContentView.transform = transform1;
 }

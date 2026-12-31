@@ -888,3 +888,112 @@ static void SCVideoStateInit(void) {
         }];
     }
 }
+
+#pragma mark - SideStore shell: the app's own PiP
+
+// SideStore shell: an app running in a LiveContainer window cannot show iOS's PiP itself (it runs in an
+// extension process). Its PiP requests are passed to LiveContainer instead, which shows the window in
+// PiP cropped to the video, the way a regular PiP would look. needs proper testing on device
+
+static __weak id scLastPiPController;
+
+static NSString *scContainerName(void) {
+    return @(getenv("HOME") ?: "").lastPathComponent;
+}
+
+static CALayer *scPiPSourceLayer(id controller) {
+    CALayer *layer = nil;
+    @try {
+        layer = [controller valueForKey:@"playerLayer"];
+        if (!layer) {
+            id source = [controller valueForKey:@"contentSource"];
+            if (source) {
+                layer = [source valueForKey:@"playerLayer"];
+                if (!layer) layer = [source valueForKey:@"sampleBufferDisplayLayer"];
+                if (!layer) layer = ((UIView *)[source valueForKey:@"activeVideoCallSourceView"]).layer;
+            }
+        }
+    } @catch (NSException *exception) {
+        layer = nil;
+    }
+    return [layer isKindOfClass:CALayer.class] ? layer : nil;
+}
+
+/// Saves where the video is, in fractions of the app's window.
+static void scPublishPiPRect(id controller) {
+    CALayer *layer = scPiPSourceLayer(controller);
+    if (!layer) return;
+    CALayer *root = layer;
+    while (root.superlayer) root = root.superlayer;
+    CGSize full = root.bounds.size;
+    if (full.width <= 0 || full.height <= 0) return;
+    CGRect rect = [layer convertRect:layer.bounds toLayer:root];
+    // a player usually letterboxes the video: keep the visible frame, PiP will scale it
+    CGRect normalized = CGRectMake(rect.origin.x / full.width, rect.origin.y / full.height, rect.size.width / full.width, rect.size.height / full.height);
+    [NSUserDefaults.lcSharedDefaults setObject:NSStringFromCGRect(normalized) forKey:[@"SCPiPRect." stringByAppendingString:scContainerName()]];
+}
+
+static void scHookPiPController(void) {
+    static BOOL hooked = NO;
+    Class cls = NSClassFromString(@"AVPictureInPictureController");
+    if (hooked || !cls) return;
+    hooked = YES;
+    
+    // the PiP button of players only shows when PiP is supported and possible
+    Method supported = class_getClassMethod(cls, NSSelectorFromString(@"isPictureInPictureSupported"));
+    if (supported) method_setImplementation(supported, imp_implementationWithBlock(^BOOL(id _self) { return YES; }));
+    Method possible = class_getInstanceMethod(cls, NSSelectorFromString(@"isPictureInPicturePossible"));
+    if (possible) method_setImplementation(possible, imp_implementationWithBlock(^BOOL(id _self) { return YES; }));
+    
+    Method start = class_getInstanceMethod(cls, NSSelectorFromString(@"startPictureInPicture"));
+    if (start) method_setImplementation(start, imp_implementationWithBlock(^(id _self) {
+        scLastPiPController = _self;
+        scPublishPiPRect(_self);
+        [NSUserDefaults.lcSharedDefaults setObject:scContainerName() forKey:@"SCPiPRequestUUID"];
+        [NSUserDefaults.lcSharedDefaults synchronize];
+        notify_post("io.sidestore.shell.pip-request");
+    }));
+    
+    Method stop = class_getInstanceMethod(cls, NSSelectorFromString(@"stopPictureInPicture"));
+    if (stop) {
+        IMP original = method_getImplementation(stop);
+        method_setImplementation(stop, imp_implementationWithBlock(^(id _self) {
+            notify_post("io.sidestore.shell.pip-stop");
+            ((void (*)(id, SEL))original)(_self, NSSelectorFromString(@"stopPictureInPicture"));
+        }));
+    }
+    
+    SEL setAutoSelector = NSSelectorFromString(@"setCanStartPictureInPictureAutomaticallyFromInline:");
+    Method setAuto = class_getInstanceMethod(cls, setAutoSelector);
+    if (setAuto) {
+        IMP original = method_getImplementation(setAuto);
+        method_setImplementation(setAuto, imp_implementationWithBlock(^(id _self, BOOL value) {
+            ((void (*)(id, SEL, BOOL))original)(_self, setAutoSelector, value);
+            scLastPiPController = _self;
+            if (value) scPublishPiPRect(_self);
+            [NSUserDefaults.lcSharedDefaults setBool:value forKey:[@"SCPiPAuto." stringByAppendingString:scContainerName()]];
+            [NSUserDefaults.lcSharedDefaults synchronize];
+            notify_post("io.sidestore.shell.video-state");
+        }));
+    }
+}
+
+__attribute__((constructor))
+static void SCGuestPiPInit(void) {
+    if (!NSUserDefaults.lcGuestAppId || !NSUserDefaults.isLiveProcess || !NSUserDefaults.sideStoreExist) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSUserDefaults.lcSharedDefaults removeObjectForKey:[@"SCPiPAuto." stringByAppendingString:scContainerName()]];
+        scHookPiPController();
+    });
+    // AVKit may be loaded later than the launch
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+        scHookPiPController();
+        // keep the video position up to date for an automatic PiP when leaving
+        id controller = scLastPiPController;
+        if (controller) scPublishPiPRect(controller);
+    }];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+        id controller = scLastPiPController;
+        if (controller) scPublishPiPRect(controller);
+    }];
+}
