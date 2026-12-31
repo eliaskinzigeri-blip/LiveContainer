@@ -123,6 +123,12 @@ static PiPManager* sharedInstance = nil;
 
 /// PiP starts by itself when leaving only when the app asked for it (its own automatic PiP) and plays a video.
 - (void)scRefreshAutoStart {
+    // SideStore shell: no PiP ever starts by itself when leaving. PiP only on a tap: the app's own
+    // PiP button, or the window menu.
+    if(self.pipController && [NSUserDefaults sideStoreExist]) {
+        self.pipController.canStartPictureInPictureAutomaticallyFromInline = NO;
+    }
+    return;
     if(!PiPManager.autoPiPEnabled || !self.pipController) return;
     NSUInteger generation = ++self.scVideoStateGeneration;
     if([self scDisplayedAppPlaysVideo] && [self scDisplayedAppAllowsAutoPiP] && !CGRectIsNull([self scGuestPiPRectFor:self.displayingVC.dataUUID])) {
@@ -169,8 +175,9 @@ static PiPManager* sharedInstance = nil;
     AVPictureInPictureControllerContentSource* contentSource =  [[AVPictureInPictureControllerContentSource alloc] initWithActiveVideoCallSourceView:vc.view contentViewController:self.pipVideoCallViewController];
     self.pipController = [[AVPictureInPictureController alloc] initWithContentSource:contentSource];
     // SideStore shell: with automatic PiP, only during a video (see scRefreshAutoStart)
-    // never the whole window: only when the app's video position is known
-    self.pipController.canStartPictureInPictureAutomaticallyFromInline = PiPManager.autoPiPEnabled ? ([self scDisplayedAppPlaysVideo] && [self scDisplayedAppAllowsAutoPiP] && !CGRectIsNull([self scGuestPiPRectFor:vc.dataUUID])) : YES;
+    // SideStore shell: never starts by itself when leaving SideStore (LiveContainer's default was YES,
+    // which put the whole window in PiP each time the user left after one PiP)
+    self.pipController.canStartPictureInPictureAutomaticallyFromInline = [NSUserDefaults sideStoreExist] ? NO : YES;
     self.pipController.delegate = self;
     [self.pipController setValue:@1 forKey:@"controlsStyle"];
 }
@@ -211,7 +218,7 @@ static PiPManager* sharedInstance = nil;
     // the app's own PiP (button or automatic) shows only its video, like a regular PiP
     BOOL guestPiP = self.scGuestRequested || (self.scStartedAutomatically && [self scDisplayedAppAllowsAutoPiP]);
     self.scCropRect = (PiPManager.autoPiPEnabled && guestPiP) ? [self scGuestPiPRectFor:self.displayingVC.dataUUID] : CGRectNull;
-    if(PiPManager.autoPiPEnabled && self.scStartedAutomatically && CGRectIsNull(self.scCropRect)) {
+    if([NSUserDefaults sideStoreExist] && self.scStartedAutomatically && !self.scGuestRequested) {
         // SideStore shell: never a PiP of the whole window when leaving
         dispatch_async(dispatch_get_main_queue(), ^{ [pictureInPictureController stopPictureInPicture]; });
     }
