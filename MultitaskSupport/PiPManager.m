@@ -108,6 +108,7 @@ static PiPManager* sharedInstance = nil;
     NSString *dataUUID = [NSUserDefaults.lcSharedDefaults stringForKey:@"SCPiPRequestUUID"];
     AppSceneViewController *vc = dataUUID ? [scAppWindows objectForKey:dataUUID] : nil;
     if(!vc) return;
+    if(CGRectIsNull([self scGuestPiPRectFor:dataUUID])) return;   // video not found: no PiP rather than the whole window
     if(self.pipController.isPictureInPictureActive && self.displayingVC == vc) return;
     [self startPiPWithVC:vc];
     // after the synchronous clean-up of startPiPWithVC, which resets the flag; PiP starts a moment later
@@ -124,7 +125,7 @@ static PiPManager* sharedInstance = nil;
 - (void)scRefreshAutoStart {
     if(!PiPManager.autoPiPEnabled || !self.pipController) return;
     NSUInteger generation = ++self.scVideoStateGeneration;
-    if([self scDisplayedAppPlaysVideo] && [self scDisplayedAppAllowsAutoPiP]) {
+    if([self scDisplayedAppPlaysVideo] && [self scDisplayedAppAllowsAutoPiP] && !CGRectIsNull([self scGuestPiPRectFor:self.displayingVC.dataUUID])) {
         self.pipController.canStartPictureInPictureAutomaticallyFromInline = YES;
     } else {
         // a video paused because the user is leaving must still go to PiP: turn it off a little later
@@ -168,7 +169,8 @@ static PiPManager* sharedInstance = nil;
     AVPictureInPictureControllerContentSource* contentSource =  [[AVPictureInPictureControllerContentSource alloc] initWithActiveVideoCallSourceView:vc.view contentViewController:self.pipVideoCallViewController];
     self.pipController = [[AVPictureInPictureController alloc] initWithContentSource:contentSource];
     // SideStore shell: with automatic PiP, only during a video (see scRefreshAutoStart)
-    self.pipController.canStartPictureInPictureAutomaticallyFromInline = PiPManager.autoPiPEnabled ? ([self scDisplayedAppPlaysVideo] && [self scDisplayedAppAllowsAutoPiP]) : YES;
+    // never the whole window: only when the app's video position is known
+    self.pipController.canStartPictureInPictureAutomaticallyFromInline = PiPManager.autoPiPEnabled ? ([self scDisplayedAppPlaysVideo] && [self scDisplayedAppAllowsAutoPiP] && !CGRectIsNull([self scGuestPiPRectFor:vc.dataUUID])) : YES;
     self.pipController.delegate = self;
     [self.pipController setValue:@1 forKey:@"controlsStyle"];
 }
@@ -209,6 +211,10 @@ static PiPManager* sharedInstance = nil;
     // the app's own PiP (button or automatic) shows only its video, like a regular PiP
     BOOL guestPiP = self.scGuestRequested || (self.scStartedAutomatically && [self scDisplayedAppAllowsAutoPiP]);
     self.scCropRect = (PiPManager.autoPiPEnabled && guestPiP) ? [self scGuestPiPRectFor:self.displayingVC.dataUUID] : CGRectNull;
+    if(PiPManager.autoPiPEnabled && self.scStartedAutomatically && CGRectIsNull(self.scCropRect)) {
+        // SideStore shell: never a PiP of the whole window when leaving
+        dispatch_async(dispatch_get_main_queue(), ^{ [pictureInPictureController stopPictureInPicture]; });
+    }
     [self.displayingDecoratedVC minimizeWindowPiP];
     if(self.displayingVC.usesHostingControllerAPI) {
         self.pipVideoCallContentView.frame = CGRectMake(0, 0, self.displayingVC.view.bounds.size.width, self.displayingVC.view.bounds.size.height);
